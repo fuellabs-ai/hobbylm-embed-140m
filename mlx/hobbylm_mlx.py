@@ -12,6 +12,7 @@ tokenizer.json via the `tokenizers` library, so the ids are identical to Sentenc
 """
 import json
 import math
+import threading
 from pathlib import Path
 
 import mlx.core as mx
@@ -20,6 +21,11 @@ import numpy as np
 from tokenizers import Tokenizer
 
 PROMPTS = {"query": "query: ", "passage": "passage: ", "document": "passage: "}
+
+SORT_MIN_ROWS = 64     # MoE: sort token-expert pairs by expert id once N * top_k reaches this (below it, sorting costs more)
+ROPE_MIN_POS = 2048    # RoPE table length (covers max_seq_length 2048); grows on demand
+_ROPE = {}
+_ROPE_LOCK = threading.Lock()
 
 
 class RMSNorm(nn.Module):
@@ -37,6 +43,25 @@ def rope(x, cos, sin):
     d = x.shape[-1] // 2
     x1, x2 = x[..., :d], x[..., d:]
     return mx.concatenate([x1 * cos - x2 * sin, x2 * cos + x1 * sin], axis=-1)
+
+
+def rope_table(theta, head_dim, n):
+    """float32 (cos, sin), each (>= n, head_dim / 2), cached per (theta, head_dim). It is the same expression the
+    model used to evaluate on every call (position * inverse frequency, then cos / sin), so float32 values are
+    identical. Not safe to grow inside mx.compile: `Encoder` grows it before calling the compiled forward."""
+    key = (float(theta), int(head_dim))
+    t = _ROPE.get(key)
+    if t is None or t[0].shape[0] < n:
+        with _ROPE_LOCK:
+            t = _ROPE.get(key)
+            if t is None or t[0].shape[0] < n:
+                n = max(n, ROPE_MIN_POS)
+                inv = 1.0 / (theta ** (mx.arange(0, head_dim, 2).astype(mx.float32) / head_dim))
+                freqs = mx.arange(n).astype(mx.float32)[:, None] * inv
+                t = (mx.cos(freqs), mx.sin(freqs))
+                mx.eval(t)
+                _ROPE[key] = t
+    return t
 
 
 class Attention(nn.Module):
@@ -82,8 +107,13 @@ class Experts(nn.Module):
         self.w13 = mx.zeros((c["num_experts"], c["hidden_size"], 2 * c["expert_intermediate_size"]))
         self.w2 = mx.zeros((c["num_experts"], c["expert_intermediate_size"], c["hidden_size"]))
 
-    def mm(self, name, x, idx):
-        return mx.gather_mm(x, getattr(self, name), rhs_indices=idx)
+    def sort_ok(self, dtype):
+        # float32 gather_mm with sorted indices takes a reduced-precision kernel (relative error ~8e-4 vs ~2e-7 unsorted
+        # on M5 Max, MLX 0.32.5); float16 / bfloat16 results are identical either way. Keep float32 exact.
+        return dtype != mx.float32
+
+    def mm(self, name, x, idx, sorted_indices=False):
+        return mx.gather_mm(x, getattr(self, name), rhs_indices=idx, sorted_indices=sorted_indices)
 
 
 class QuantizedExperts(nn.Module):
@@ -100,10 +130,14 @@ class QuantizedExperts(nn.Module):
             if len(r) > 2:                       # affine has biases; mxfp4 / nvfp4 do not
                 setattr(self, name + "_biases", r[2])
 
-    def mm(self, name, x, idx):
+    def sort_ok(self, dtype):
+        return True
+
+    def mm(self, name, x, idx, sorted_indices=False):
         b = getattr(self, name + "_biases", None)
         return mx.gather_qmm(x, getattr(self, name), getattr(self, name + "_scales"), b, rhs_indices=idx,
-                             transpose=True, group_size=self.group_size, bits=self.bits, mode=self.mode)
+                             transpose=True, group_size=self.group_size, bits=self.bits, mode=self.mode,
+                             sorted_indices=sorted_indices)
 
 
 class MoE(nn.Module):
@@ -123,11 +157,24 @@ class MoE(nn.Module):
         biased = scores + self.expert_bias.astype(mx.float32)
         topi = mx.argpartition(-biased, kth=self.top_k - 1, axis=-1)[..., : self.top_k]   # selection uses the bias
         topv = mx.take_along_axis(scores, topi, axis=-1)                                  # weights do not
-        xe = x[:, None, None, :]                                                           # (N, 1, 1, D)
-        h = self.experts.mm("w13", xe, topi)                                               # (N, k, 1, 2I)
-        h = nn.silu(h[..., : self.inter]) * h[..., self.inter:]
-        y = self.experts.mm("w2", h, topi)                                                 # (N, k, 1, D)
-        y = (y.squeeze(-2) * topv[..., None].astype(y.dtype)).sum(axis=1)
+        N, k = x.shape[0], self.top_k
+        if N * k >= SORT_MIN_ROWS and self.experts.sort_ok(x.dtype):
+            # group the N * k (token, expert) rows by expert id so gather_mm / gather_qmm can run each expert's rows
+            # together (sorted_indices=True), then put the outputs back in token order
+            flat = topi.reshape(-1)
+            order = mx.argsort(flat)
+            inv = mx.argsort(order)
+            idx = flat[order]
+            xs = x[order // k][:, None, :]                                                 # (N*k, 1, D)
+            h = self.experts.mm("w13", xs, idx, sorted_indices=True)                       # (N*k, 1, 2I)
+            h = nn.silu(h[..., : self.inter]) * h[..., self.inter:]
+            y = self.experts.mm("w2", h, idx, sorted_indices=True)[:, 0][inv].reshape(N, k, -1)
+        else:
+            xe = x[:, None, None, :]                                                       # (N, 1, 1, D)
+            h = self.experts.mm("w13", xe, topi)                                           # (N, k, 1, 2I)
+            h = nn.silu(h[..., : self.inter]) * h[..., self.inter:]
+            y = self.experts.mm("w2", h, topi).squeeze(-2)                                 # (N, k, D)
+        y = (y * topv[..., None].astype(y.dtype)).sum(axis=1)
         return y.reshape(shape)
 
 
@@ -157,10 +204,9 @@ class HobbyLMModel(nn.Module):
         mask = attention_mask.astype(mx.bool_)
         B, S = input_ids.shape
         pos = mx.maximum(mx.cumsum(mask.astype(mx.int32), axis=-1) - 1, 0)
-        inv = 1.0 / (c["rope_theta"] ** (mx.arange(0, c["head_dim"], 2).astype(mx.float32) / c["head_dim"]))
-        freqs = pos.astype(mx.float32)[..., None] * inv
+        cos_t, sin_t = rope_table(c["rope_theta"], c["head_dim"], S)                       # cached float32 tables
         x = self.embed(input_ids)
-        cos, sin = mx.cos(freqs)[:, None].astype(x.dtype), mx.sin(freqs)[:, None].astype(x.dtype)
+        cos, sin = cos_t[pos][:, None].astype(x.dtype), sin_t[pos][:, None].astype(x.dtype)
         add_mask = mx.where(mask, 0.0, -mx.inf).astype(x.dtype)[:, None, None, :]
         hidden = [x] if return_hidden else None
         for blk in self.blocks:
@@ -309,8 +355,13 @@ def load_quantized(repo_dir, quant_dir):
 # ---------------------------------------------------------------- tokenizer + encode
 
 class Encoder:
+    """`compile` wraps the forward pass in mx.compile (tail batches are padded to the next power of two so compiled
+    shapes are reused without recompiling). `s_bucket` rounds each batch's padded length up to a multiple of it
+    (0 = pad to the longest text). `sort_by_length` groups texts of similar length into the same batch to cut
+    padding; `encode` still returns rows in the order of `texts`."""
+
     def __init__(self, repo_dir, dtype=mx.float32, max_seq_length=None, bits=None, group_size=64, parts=None,
-                 quant_dir=None):
+                 quant_dir=None, compile=True, s_bucket=64, sort_by_length=True):
         repo_dir = Path(repo_dir)
         if quant_dir:
             self.model = load_quantized(repo_dir, quant_dir)
@@ -322,23 +373,51 @@ class Encoder:
         self.max_seq_length = max_seq_length
         self.tok.enable_truncation(max_length=max_seq_length)   # truncation reserves room for the appended EOT
         self.pad_id = self.model.c["pad_token_id"]
+        self.s_bucket = s_bucket
+        self.sort_by_length = sort_by_length
+        self._compiled = bool(compile)
+        m = self.model
+        self._forward = mx.compile(lambda i, a: m(i, a), inputs=m.state) if self._compiled else (lambda i, a: m(i, a))
 
     def tokenize(self, texts, prompt_name=None):
         prefix = PROMPTS[prompt_name] if prompt_name else ""
         return [e.ids for e in self.tok.encode_batch([prefix + t for t in texts])]
 
     def encode_ids(self, id_lists):
-        S = max(len(x) for x in id_lists)
-        ids = np.full((len(id_lists), S), self.pad_id, dtype=np.int32)
-        am = np.zeros((len(id_lists), S), dtype=np.int32)
+        n = len(id_lists)
+        if n == 0:
+            return np.empty((0, self.model.c["hidden_size"]), dtype=np.float32)
+        if any(len(x) == 0 for x in id_lists):
+            raise ValueError("encode_ids requires non-empty token id sequences")
+        longest = max(len(x) for x in id_lists)
+        if longest > self.max_seq_length:
+            raise ValueError(f"sequence length {longest} exceeds max_seq_length {self.max_seq_length}")
+        S = longest
+        if self.s_bucket:
+            S = max(longest, min(-(-longest // self.s_bucket) * self.s_bucket, self.max_seq_length))
+        rope_table(self.model.c["rope_theta"], self.model.c["head_dim"], S)    # grow the table outside mx.compile
+        Bp = (1 << (n - 1).bit_length()) if self._compiled else n
+        ids = np.full((Bp, S), self.pad_id, dtype=np.int32)
+        am = np.zeros((Bp, S), dtype=np.int32)
+        if Bp > n:
+            am[n:, 0] = 1                                                      # dummy rows keep one live key: no all -inf softmax
         for i, x in enumerate(id_lists):
             ids[i, : len(x)] = x
             am[i, : len(x)] = 1
-        out = self.model(mx.array(ids), mx.array(am))
+        out = self._forward(mx.array(ids), mx.array(am))
         mx.eval(out)
-        return np.array(out)
+        return np.array(out)[:n]
 
     def encode(self, texts, prompt_name=None, batch_size=32):
+        if batch_size <= 0:
+            raise ValueError(f"batch_size must be positive, got {batch_size}")
         id_lists = self.tokenize(texts, prompt_name)
-        return np.concatenate([self.encode_ids(id_lists[i: i + batch_size])
-                               for i in range(0, len(id_lists), batch_size)])
+        res = np.empty((len(id_lists), self.model.c["hidden_size"]), dtype=np.float32)
+        order = range(len(id_lists))
+        if self.sort_by_length:
+            order = sorted(order, key=lambda i: len(id_lists[i]))
+        order = list(order)
+        for i in range(0, len(order), batch_size):
+            sel = order[i: i + batch_size]
+            res[sel] = self.encode_ids([id_lists[j] for j in sel])
+        return res
