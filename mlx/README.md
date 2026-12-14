@@ -1,6 +1,6 @@
 # HobbyLM-Embed-140M on Mac (MLX)
 
-An MLX port of [harims95/hobbylm-embed-140m](https://huggingface.co/harims95/hobbylm-embed-140m) for Apple Silicon. It gives the same 512-d, L2-normalised vectors as Sentence Transformers: in float32 the lowest cosine is 1.00000000 on our test inputs.
+An MLX port of [harims95/hobbylm-embed-140m](https://huggingface.co/harims95/hobbylm-embed-140m) for Apple Silicon. It gives the same 512-d, L2-normalised vectors as Sentence Transformers: in float32 the lowest cosine is 1.00000000 on the 6-input M4 reference suite below (and on 100 variable-length passages on M5 Max / MLX 0.32.5, this fast path matches unpatched float32 at `1.000000` mean / `0.999973` min).
 
 Weights (float16): [harims95/hobbylm-embed-140m-mlx](https://huggingface.co/harims95/hobbylm-embed-140m-mlx)
 
@@ -26,13 +26,21 @@ print(q.shape)        # (1, 512)
 print(q @ p.T)        # vectors are L2-normalised, so this is cosine similarity
 ```
 
+To run this checkout's `mlx/hobbylm_mlx.py` (instead of the copy downloaded inside the HF snapshot), insert this repo's `mlx/` directory ahead of `path` on `sys.path`:
+
+```python
+sys.path.insert(0, "mlx")
+from hobbylm_mlx import Encoder
+```
+
 - **Prompts:** as with the main model, queries need `prompt_name="query"` and documents need `prompt_name="passage"` for search and RAG. Use no prompt for similarity, clustering and classification.
 - **Input length:** 512 tokens by default, read from the model's `sentence_bert_config.json`. For long documents, pass `max_seq_length=2048`: `Encoder(path, quant_dir=path, max_seq_length=2048)`.
 - **Output:** NumPy arrays, one 512-d vector per text.
+- **Fast-path options (enabled by default):** `Encoder(..., compile=True, s_bucket=64, sort_by_length=True)` wraps the forward pass in `mx.compile` (bucketing sequence lengths to multiples of `s_bucket` and padding compiled tail batches to the next power of two so compiled shapes are reused), caches the float32 RoPE table, sorts token-expert rows by expert id for `mx.gather_mm` / `mx.gather_qmm` (`sorted_indices=True`) on float16 and quantized models (float32 stays unsorted for exact precision), and groups texts by token length inside `encode` before restoring the input order. Pass `compile=False, s_bucket=0, sort_by_length=False` for uncompiled, input-order execution.
 
 ## Tested
 
-Tested on Apple M4 (macOS 15.5, mlx 0.32.4), Python 3.15.2. The reference is Sentence Transformers 6.3.0 with torch 2.15.0 and transformers 5.24.0 on CPU, float32, model revision `ea708cee`.
+Historical baseline (unpatched port): Apple M4 (macOS 15.5, mlx 0.32.4), Python 3.15.2. The reference is Sentence Transformers 6.3.0 with torch 2.15.0 and transformers 5.24.0 on CPU, float32, model revision `ea708cee`.
 
 | Check (6 inputs: 3 queries, 3 passages, from 5 to 512 tokens) | Result |
 | --- | --- |
@@ -60,8 +68,8 @@ python3 -m venv .venv
 
 ## What does not match exactly, and why
 
-- **float16, "what is the capital of france": cosine 0.99965.** For one token, the router's top-8 choice flips between two nearly tied experts because of float16 rounding. Encoded on its own, this query gives 0.999999. In float32 the routing is identical and the cosine is 1.0. The router always runs in float32, as in the reference.
-- **Small float32 differences inside the MoE blocks (largest 2.7e-04).** The MLX version adds up the expert outputs in a different order from the reference loop. The final vectors are unchanged (cosine 1.00000000).
+- **float16, "what is the capital of france": cosine 0.99965.** For one token, the router's top-8 choice flips between two nearly tied experts because of float16 rounding. Encoded on its own, this query gives 0.999999. On 100 synthetic variable-length passages (`batch_size=32`, Apple M5 Max, MLX 0.32.5), float16 cosine vs unpatched float32 measured `0.999938` mean (`0.999557` min). The router always runs in float32, as in the reference.
+- **Small float32 differences inside the MoE blocks (largest 2.7e-04).** The MLX version adds up the expert outputs in a different order from the reference loop. On the 6-input M4 reference suite the final vectors match at cosine `1.00000000` (and on 100 variable-length passages on M5 Max / MLX 0.32.5, compiled fast-path float32 matches unpatched float32 at `1.000000` mean / `0.999973` min).
 
 ## How it maps to the reference
 
