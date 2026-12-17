@@ -28,6 +28,7 @@ hobbylm_hf/        model code, byte-identical to the files shipped with the weig
 examples/          quickstart (encode_query / encode_document), semantic search, plain-text similarity
 gguf/              GGUF converter, llama.cpp helper (exact pooling) and RUN-LOCALLY.md
 mlx/               MLX port for Apple Silicon, with its check against Sentence Transformers
+rerank/            opt-in late-interaction (MaxSim) reranker with an int8 or int4 token store, for long documents
 tests/             offline tests: code hashes, pooling contract, example outputs vs stored reference vectors
 requirements.txt   tested versions (CPU)
 LICENSE, NOTICE
@@ -161,6 +162,8 @@ In synthetic long-document tests (LongEmbed passkey and needle, 2,048-token docu
 On MTEB(eng, v2) the 40-task mean is unchanged at 2,048 (63.16 -> 63.14); long-text similarity (STS22) drops 1.7 points.
 
 The final fine-tuning stage used inputs of at most 256 tokens; lengths beyond 2,048 are not tested.
+
+For long-document and question-answering search, an opt-in reranker in [rerank/](rerank/) rescores the dense top 32 with token-level MaxSim (LongEmbed at 2,048: 49.33 -> 56.29). It is not a default: it lowers argument retrieval (ArguAna), and it stores per-token vectors (514 bytes per token in int8, 258 in Hadamard int4). `rerank_long_docs` applies it only when the dense top-1 document has at least 512 tokens; on all 41 MTEB(eng, v2) tasks that leaves 33 tasks exactly unchanged, and the results and the one task it hurts are in [rerank/README.md](rerank/README.md).
 
 ## What it does
 
